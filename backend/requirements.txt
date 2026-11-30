@@ -41,6 +41,9 @@ channels==4.1.0
 channels-redis==4.2.0
 daphne==4.1.2
 celery==5.4.0
+# Figé : kombu 5.7 exige redis-py ≥ 6.1 (VersionMismatch) — avec redis 5.2
+# ci-dessous, le worker Celery s'arrêtait au démarrage sans aucun message.
+kombu==5.6.2
 django-celery-beat==2.7.0
 django-celery-results==2.5.1
 redis==5.2.0
