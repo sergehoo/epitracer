@@ -104,8 +104,9 @@ def test_filters_apply_to_all_followups(client, entry_point, ebola_disease, foll
     assert _get(client, arrival_from=arrival.isoformat(), arrival_to=arrival.isoformat())[
         "count"
     ] == 1
-    # « Sans check-in depuis 48 h » : tous sauf celui qui a fait son check-in.
-    assert _get(client, missed=1)["count"] == 25
+    # « Sans check-in depuis 48 h » : ni celui qui a fait son check-in, ni les
+    # 6 suivis débutés il y a moins de 48 h (rien n'a encore pu être manqué).
+    assert _get(client, missed=1)["count"] == 20
     assert _get(client, risk="low")["count"] == 26
     assert _get(client, risk="critical")["count"] == 0
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from django.db.models import Count, Exists, F, Max, OuterRef, Q, Subquery
+from django.db.models import Exists, F, Max, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from rest_framework import status as http_status
 from rest_framework.response import Response
@@ -21,6 +21,18 @@ from rest_framework.views import APIView
 from apps.accounts.models import RoleCode
 from apps.core.permissions import HasRole, IsAuthenticatedAndActive
 from apps.travelers.models import Traveler
+
+from apps.medical.models import FollowUpAction
+from apps.quarantine.lifecycle import (
+    OPEN_STATUSES,
+    TABS,
+    UNRESOLVED_ALERT_STATUSES,
+    in_progress_q,
+    missed_checkin_q,
+    overdue_q,
+    review_reason_label,
+    tab_q,
+)
 
 from . import services
 from .models import DataAccessLog, TravelerLocationPing
@@ -89,7 +101,7 @@ def _filter_followups(qs, request, *, cutoff_48h):
         )
     if params.get("missed") in ("1", "true"):
         # Même définition que l'indicateur « Manqués (>48h) ».
-        qs = qs.filter(Q(last_check_date__lt=cutoff_48h) | Q(last_check_date__isnull=True))
+        qs = qs.filter(missed_checkin_q(cutoff_48h))
     arrival_from = _date_param(request, "arrival_from")
     arrival_to = _date_param(request, "arrival_to")
     if arrival_from:
@@ -129,10 +141,16 @@ def _city_options(qs) -> list[dict]:
     return sorted(options, key=lambda o: o["label"].lower())
 
 
-def _followup_row(q, today) -> dict:
+def _followup_row(q, today, diseases: list[str]) -> dict:
     t = q.traveler
     feeling = (q.last_check_details or {}).get("feeling") if q.last_check_details else None
+    review = getattr(q, "review_reason", None)
     return {
+        "diseases": diseases,
+        "status": q.status,
+        "expected_end_on": q.expected_end_on,
+        "overdue": q.status in OPEN_STATUSES and q.expected_end_on < today,
+        "review_reason": review_reason_label(review) if review else None,
         "public_id": t.public_id,
         "full_name": t.full_name,
         "phone": t.phone_mobile,
@@ -169,7 +187,7 @@ class FollowupsOverviewView(APIView):
     required_roles = ALLOWED_ROLES
 
     def get(self, request):
-        from apps.quarantine.models import DailyCheck, QuarantineRecord, QuarantineStatus
+        from apps.quarantine.models import DailyCheck, QuarantineRecord
         from apps.surveillance.models import HealthAlert
 
         today = date.today()
@@ -195,56 +213,83 @@ class FollowupsOverviewView(APIView):
             .order_by("-created_at")
         )
 
-        active = (
+        last_review_sq = (
+            FollowUpAction.objects.filter(
+                followup_case=OuterRef("pk"), metadata__kind="closure_blocked",
+            ).order_by("-performed_at")
+        )
+        base = (
             QuarantineRecord.objects
-            .filter(status__in=[QuarantineStatus.ACTIVE, QuarantineStatus.EXTENDED])
-            .select_related("traveler", "traveler__entry_point")
+            .select_related("traveler", "traveler__entry_point", "disease")
             .annotate(
                 last_check_date=Subquery(last_check_sq.values("check_date")[:1]),
                 last_check_has_symptoms=Subquery(last_check_sq.values("has_symptoms")[:1]),
                 last_check_details=Subquery(last_check_sq.values("symptoms_details")[:1]),
                 last_location_at=Subquery(last_ping_sq.values("captured_at")[:1]),
                 last_risk_level=Subquery(last_investigation_sq.values("risk_level")[:1]),
+                review_reason=Subquery(last_review_sq.values("metadata__reason")[:1]),
             )
         )
 
-        # KPIs en 1 agrégat (sans matérialiser le queryset complet)
-        kpis_qs = active.aggregate(
-            active_count=Count("id"),
-            checked_today=Count("id", filter=Q(last_check_date=today)),
-            missed_48h=Count("id", filter=Q(last_check_date__lt=cutoff_48h) | Q(last_check_date__isnull=True)),
-        )
+        def travelers(qs) -> int:
+            return qs.values("traveler").distinct().count()
+
+        # Indicateurs en VOYAGEURS (un voyageur suivi pour 2 maladies = 1) et
+        # sur les seuls suivis en cours (date de fin non dépassée).
+        ongoing = base.filter(in_progress_q(today))
         kpis = {
-            "active": kpis_qs["active_count"] or 0,
-            "checked_today": kpis_qs["checked_today"] or 0,
-            "missed_48h": kpis_qs["missed_48h"] or 0,
+            "active": travelers(ongoing),
+            "checked_today": travelers(ongoing.filter(last_check_date=today)),
+            "missed_48h": travelers(ongoing.filter(missed_checkin_q(cutoff_48h))),
+            "overdue": travelers(base.filter(overdue_q(today))),
             "open_alerts": HealthAlert.objects.filter(
-                status__in=["open", "ack", "investigating", "OPEN", "ACK", "INVESTIGATING"],
+                status__in=UNRESOLVED_ALERT_STATUSES,
             ).count(),
             "with_recent_location": TravelerLocationPing.objects
                 .filter(captured_at__gte=cutoff_7d)
                 .values("traveler").distinct().count(),
         }
+        tab_counts = {tab: travelers(base.filter(tab_q(tab, today))) for tab in TABS}
 
-        filtered = _filter_followups(active, request, cutoff_48h=cutoff_48h)
+        tab = request.query_params.get("tab") or "en_cours"
+        tab = tab if tab in TABS else "en_cours"
+        in_tab = base.filter(tab_q(tab, today))
+        filtered = _filter_followups(in_tab, request, cutoff_48h=cutoff_48h)
+        # Une ligne par voyageur : son suivi qui se termine le plus tard.
+        representatives = (
+            filtered.order_by("traveler_id", "-expected_end_on", "-pk")
+            .distinct("traveler_id").values("pk")
+        )
         ordering = request.query_params.get("ordering") or "day"
-        filtered = filtered.order_by(*FOLLOWUPS_ORDERINGS.get(ordering, FOLLOWUPS_ORDERINGS["day"]))
-        count = filtered.count()
+        listed = base.filter(pk__in=Subquery(representatives)).order_by(
+            *FOLLOWUPS_ORDERINGS.get(ordering, FOLLOWUPS_ORDERINGS["day"]),
+        )
+        count = listed.count()
         page_size = _int_param(
             request, "page_size", FOLLOWUPS_PAGE_SIZE, lo=1, hi=FOLLOWUPS_MAX_PAGE_SIZE,
         )
         last_page = max(1, -(-count // page_size))
         page = _int_param(request, "page", 1, lo=1, hi=last_page)
         offset = (page - 1) * page_size
-        rows = [_followup_row(q, today) for q in filtered[offset:offset + page_size]]
+        page_cases = list(listed[offset:offset + page_size])
+        diseases: dict[int, list[str]] = {}
+        for traveler_id, code in (
+            filtered.filter(traveler_id__in=[c.traveler_id for c in page_cases])
+            .order_by("disease__code").values_list("traveler_id", "disease__code")
+        ):
+            if code not in diseases.setdefault(traveler_id, []):
+                diseases[traveler_id].append(code)
+        rows = [_followup_row(q, today, diseases.get(q.traveler_id, [])) for q in page_cases]
 
         return Response({
             "kpis": kpis,
+            "tab": tab,
+            "tab_counts": tab_counts,
             "count": count,
             "page": page,
             "page_size": page_size,
             "rows": rows,
-            "city_options": _city_options(active),
+            "city_options": _city_options(in_tab),
         })
 
 

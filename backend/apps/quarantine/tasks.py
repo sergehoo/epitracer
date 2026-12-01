@@ -8,8 +8,7 @@ from django.utils import timezone
 
 from apps.surveillance.services import trigger_alert
 
-from .models import DailyCheck, QuarantineRecord, QuarantineStatus
-from .services import close_quarantine
+from .models import QuarantineRecord
 
 
 @shared_task(name="quarantine.send_daily_reminders")
@@ -28,33 +27,54 @@ def send_daily_reminders():
 
 @shared_task(name="quarantine.detect_missed_checks")
 def detect_missed_checks(grace_hours: int = 36):
-    """Déclenche une alerte si un voyageur n'a pas fait son check quotidien."""
+    """Alerte si un voyageur en cours de suivi n'a pas fait son check quotidien.
+
+    Ni pour un suivi échu (date de fin dépassée), ni en double : une seule
+    alerte non résolue par dossier.
+    """
+    from apps.surveillance.models import HealthAlert
+
+    from .lifecycle import (
+        LEGACY_MISSED_CHECK_ALERT_CODE,
+        UNRESOLVED_ALERT_STATUSES,
+        in_progress_q,
+    )
+
     today = timezone.now().date()
     threshold = today - timedelta(days=1)
-    qs = QuarantineRecord.objects.filter(status=QuarantineStatus.ACTIVE)
+    qs = QuarantineRecord.objects.filter(in_progress_q(today)).select_related("traveler")
     raised = 0
     for qr in qs.iterator(chunk_size=500):
         last_check = qr.daily_checks.order_by("-check_date").first()
-        if last_check is None or last_check.check_date < threshold:
-            trigger_alert(
-                code="quarantine_missed_check",
-                title=f"Suivi manqué - {qr.traveler.public_id}",
-                description=f"Aucun check depuis {grace_hours}h pour la quarantaine {qr.uuid}.",
-                severity="medium",
-                disease=qr.disease,
-                target=qr,
-            )
-            raised += 1
+        if last_check is not None and last_check.check_date >= threshold:
+            continue
+        if last_check is None and qr.started_on >= threshold:
+            continue
+        if HealthAlert.objects.filter(
+            code=LEGACY_MISSED_CHECK_ALERT_CODE, target_id=str(qr.pk),
+            status__in=UNRESOLVED_ALERT_STATUSES,
+        ).exists():
+            continue
+        trigger_alert(
+            code=LEGACY_MISSED_CHECK_ALERT_CODE,
+            title=f"Suivi manqué - {qr.traveler.public_id}",
+            description=f"Aucun check depuis {grace_hours}h pour la quarantaine {qr.uuid}.",
+            severity="medium",
+            disease=qr.disease,
+            target=qr,
+        )
+        raised += 1
     return {"alerts_raised": raised}
 
 
 @shared_task(name="quarantine.auto_close_completed")
 def auto_close_completed():
-    """Clôt automatiquement les quarantaines arrivées au terme prévu."""
-    today = timezone.now().date()
-    qs = QuarantineRecord.objects.filter(status=QuarantineStatus.ACTIVE, expected_end_on__lte=today)
-    closed = 0
-    for qr in qs.iterator(chunk_size=500):
-        close_quarantine(qr)
-        closed += 1
-    return {"closed": closed}
+    """Alias historique → `medical.auto_close_completed_followups`.
+
+    L'ancienne version clôturait tout suivi échu sans regarder les symptômes
+    critiques ni les résultats de laboratoire : un dossier non résolu doit au
+    contraire partir en revue sanitaire.
+    """
+    from apps.medical.tasks import auto_close_completed_followups
+
+    return auto_close_completed_followups.run()
