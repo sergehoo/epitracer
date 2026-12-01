@@ -51,6 +51,7 @@ from celery import shared_task
 from django.db import transaction
 from django.utils import timezone
 
+from apps.quarantine.lifecycle import review_reason_label
 from apps.quarantine.models import (
     DailyCheck,
     DailyCheckStatus,
@@ -750,18 +751,27 @@ def escalate_critical_symptoms(self) -> dict:
 # ============================================================================
 
 
+# Motifs « pas encore à échéance » : ni clôture ni revue sanitaire.
+_NOT_DUE = ("end_date_not_reached", "duration_not_reached")
+
+
 def _can_close(
     case: QuarantineRecord, protocol: DiseaseFollowupProtocol | None
 ) -> tuple[bool, str]:
-    """Évalue les conditions de clôture selon protocol.closure_rules."""
-    rules = (protocol.closure_rules if protocol else None) or {}
-    duration = int((protocol.duration_days if protocol else 21) or 21)
+    """Évalue les conditions de clôture selon protocol.closure_rules.
 
+    L'échéance est la date de fin du suivi (`expected_end_on`), fixée par le
+    protocole de la maladie à l'ouverture et repoussée en cas de prolongation —
+    plus de durée de 21 jours codée en dur.
+    """
+    rules = (protocol.closure_rules if protocol else None) or {}
     today = _today()
-    days_elapsed = (today - case.started_on).days + 1 if case.started_on else 0
-    required_days = int(rules.get("days_completed", duration) or duration)
-    if days_elapsed < required_days:
-        return False, "duration_not_reached"
+    if case.expected_end_on and case.expected_end_on > today:
+        return False, "end_date_not_reached"
+    if rules.get("days_completed"):
+        days_elapsed = (today - case.started_on).days + 1 if case.started_on else 0
+        if days_elapsed < int(rules["days_completed"]):
+            return False, "duration_not_reached"
 
     if rules.get("no_critical_symptom", True):
         critical_exists = MedicalSymptomReport.objects.filter(
@@ -790,6 +800,120 @@ def _can_close(
     return True, "ok"
 
 
+def _flag_health_review(case: QuarantineRecord, why: str) -> bool:
+    """Oriente un suivi échu mais médicalement non résolu vers une revue
+    sanitaire : une seule action planifiée par motif, le suivi reste ouvert."""
+    already = FollowUpAction.objects.filter(
+        followup_case=case,
+        metadata__kind="closure_blocked",
+        metadata__reason=why,
+    ).exists()
+    if already:
+        return False
+    _log_action(
+        case,
+        action_type=FollowUpActionType.DAY_CLOSED,
+        title=f"Revue sanitaire requise — {review_reason_label(why)}",
+        description=(
+            "La date de fin du suivi est atteinte mais une condition de clôture "
+            "n'est pas remplie : le dossier reste ouvert pour décision médicale."
+        ),
+        metadata={"kind": "closure_blocked", "reason": why, "health_review": True},
+        status=FollowUpActionStatus.PLANNED,
+    )
+    return True
+
+
+def close_or_review_due_followup(case: QuarantineRecord, *, notify: bool = True) -> str:
+    """Traite un suivi ouvert : « not_due », « review » ou « closed ».
+
+    `notify=False` (régularisation d'anciens suivis) : ni message au voyageur
+    ni attestation, seulement la clôture tracée.
+    """
+    today = _today()
+    can, why = _can_close(case, _get_protocol(case.disease))
+    if not can:
+        if why in _NOT_DUE:
+            return "not_due"
+        _flag_health_review(case, why)
+        return "review"
+
+    duration = (case.expected_end_on - case.started_on).days + 1 if case.started_on else None
+    with transaction.atomic():
+        case.status = QuarantineStatus.COMPLETED
+        case.actual_end_on = today
+        case.closure_reason = "auto_completed_after_protocol_duration"
+        case.save(
+            update_fields=[
+                "status",
+                "actual_end_on",
+                "closure_reason",
+                "updated_at",
+            ]
+        )
+        _log_action(
+            case,
+            action_type=FollowUpActionType.FOLLOWUP_CLOSED,
+            title=f"Suivi clôturé automatiquement après {duration} jours sans incident",
+            description=(
+                f"Aucune condition d'alerte n'a été détectée — clôture "
+                f"automatique du suivi du voyageur {_public_id(case.traveler)}."
+            ),
+            metadata={
+                "kind": "auto_closed",
+                "duration_days": duration,
+                "started_on": case.started_on.isoformat() if case.started_on else None,
+                "actual_end_on": today.isoformat(),
+                "notified": notify,
+            },
+        )
+        _ensure_classification(
+            case,
+            code=CaseClassificationCode.CLOSED,
+            reason="auto_closed_after_protocol_duration",
+        )
+    if notify:
+        _notify_followup_completed(case, today)
+    return "closed"
+
+
+def _notify_followup_completed(case: QuarantineRecord, today: date) -> None:
+    try:
+        from apps.companion.push import push_notify
+        from apps.companion.tasks import has_other_active_followups
+        from apps.notifications.services.idempotence import ReminderKind, claim_reminder
+
+        # Suivis multimaladies : un seul message, à la fin du dernier
+        # suivi ; même clé que companion.send_completion_messages (date
+        # de fin prévue) → jamais envoyé deux fois.
+        end_on = case.expected_end_on or today
+        if not has_other_active_followups(case.traveler, end_on=end_on) and claim_reminder(
+            case.traveler, ReminderKind.FOLLOWUP_COMPLETE, end_on
+        ):
+            push_notify(
+                traveler=case.traveler,
+                title="Période d'accompagnement terminée",
+                body=(
+                    "Merci ! Votre période de surveillance sanitaire est "
+                    "terminée. Une attestation est disponible."
+                ),
+                url=f"/voyageur/suivi?id={_public_id(case.traveler)}",
+                tag="followup-complete",
+                notification_type="followup_complete",
+                dedup_date=end_on,
+            )
+    except Exception:  # pragma: no cover - best-effort
+        logger.exception("Notif fin de suivi KO (case=%s)", case.pk)
+
+    try:
+        generate_followup_completion_certificate.delay(case.pk)
+    except Exception:  # pragma: no cover - dev sync fallback
+        try:
+            generate_followup_completion_certificate.run(case.pk)
+        except Exception:
+            logger.exception("Génération PDF attestation KO (case=%s)", case.pk)
+
+
 @shared_task(
     bind=True,
     name="medical.auto_close_completed_followups",
@@ -798,121 +922,20 @@ def _can_close(
     max_retries=3,
 )
 def auto_close_completed_followups(self) -> dict:
-    """Clôt automatiquement les suivis arrivés à terme sans incident."""
-    stats = {
-        "scanned": 0,
-        "closed": 0,
-        "blocked": 0,
-        "certificates_queued": 0,
-    }
-    today = _today()
-
+    """Clôt les suivis arrivés à leur date de fin sans incident ; oriente les
+    autres (symptôme critique, labo positif, check-ins manqués) vers une revue
+    sanitaire. Les prolongations (date de fin repoussée) ne sont pas touchées."""
+    stats = {"scanned": 0, "closed": 0, "review": 0}
     qs = QuarantineRecord.objects.filter(
         status__in=[QuarantineStatus.ACTIVE, QuarantineStatus.EXTENDED],
+        expected_end_on__lte=_today(),
     ).select_related("traveler", "disease")
 
     for case in qs.iterator(chunk_size=500):
-        if case.expected_end_on and case.expected_end_on > today:
-            continue
         stats["scanned"] += 1
-        protocol = _get_protocol(case.disease)
-        can, why = _can_close(case, protocol)
-
-        if not can:
-            stats["blocked"] += 1
-            already_today = FollowUpAction.objects.filter(
-                followup_case=case,
-                action_type=FollowUpActionType.DAY_CLOSED,
-                metadata__kind="closure_blocked",
-                performed_at__date=today,
-            ).exists()
-            if not already_today:
-                _log_action(
-                    case,
-                    action_type=FollowUpActionType.DAY_CLOSED,
-                    title=f"Clôture automatique bloquée — {why}",
-                    description=(
-                        f"La période protocolaire est atteinte mais une "
-                        f"condition de clôture n'est pas remplie ({why})."
-                    ),
-                    metadata={"kind": "closure_blocked", "reason": why},
-                    status=FollowUpActionStatus.PLANNED,
-                )
-            continue
-
-        duration = (case.expected_end_on - case.started_on).days + 1 if case.started_on else 21
-        with transaction.atomic():
-            case.status = QuarantineStatus.COMPLETED
-            case.actual_end_on = today
-            case.closure_reason = "auto_completed_after_protocol_duration"
-            case.save(
-                update_fields=[
-                    "status",
-                    "actual_end_on",
-                    "closure_reason",
-                    "updated_at",
-                ]
-            )
-            _log_action(
-                case,
-                action_type=FollowUpActionType.FOLLOWUP_CLOSED,
-                title=f"Suivi clôturé automatiquement après {duration} jours sans incident",
-                description=(
-                    f"Aucune condition d'alerte n'a été détectée — clôture "
-                    f"automatique du suivi du voyageur {_public_id(case.traveler)}."
-                ),
-                metadata={
-                    "kind": "auto_closed",
-                    "duration_days": duration,
-                    "started_on": case.started_on.isoformat() if case.started_on else None,
-                    "actual_end_on": today.isoformat(),
-                },
-            )
-            _ensure_classification(
-                case,
-                code=CaseClassificationCode.CLOSED,
-                reason="auto_closed_after_protocol_duration",
-            )
-        stats["closed"] += 1
-
-        try:
-            from apps.companion.push import push_notify
-            from apps.companion.tasks import has_other_active_followups
-            from apps.notifications.services.idempotence import ReminderKind, claim_reminder
-
-            # Suivis multimaladies : un seul message, à la fin du dernier
-            # suivi ; même clé que companion.send_completion_messages (date
-            # de fin prévue) → jamais envoyé deux fois.
-            end_on = case.expected_end_on or today
-            if has_other_active_followups(case.traveler, end_on=end_on):
-                stats["completion_deferred"] = stats.get("completion_deferred", 0) + 1
-            elif not claim_reminder(case.traveler, ReminderKind.FOLLOWUP_COMPLETE, end_on):
-                stats["duplicates_avoided"] = stats.get("duplicates_avoided", 0) + 1
-            else:
-                push_notify(
-                    traveler=case.traveler,
-                    title="Période d'accompagnement terminée",
-                    body=(
-                        "Merci ! Votre période de surveillance sanitaire est "
-                        "terminée. Une attestation est disponible."
-                    ),
-                    url=f"/voyageur/suivi?id={_public_id(case.traveler)}",
-                    tag="followup-complete",
-                    notification_type="followup_complete",
-                    dedup_date=end_on,
-                )
-        except Exception:  # pragma: no cover - best-effort
-            logger.exception("Notif fin de suivi KO (case=%s)", case.pk)
-
-        try:
-            generate_followup_completion_certificate.delay(case.pk)
-            stats["certificates_queued"] += 1
-        except Exception:  # pragma: no cover - dev sync fallback
-            try:
-                generate_followup_completion_certificate.run(case.pk)
-                stats["certificates_queued"] += 1
-            except Exception:
-                logger.exception("Génération PDF attestation KO (case=%s)", case.pk)
+        outcome = close_or_review_due_followup(case)
+        if outcome in stats:
+            stats[outcome] += 1
 
     logger.info("auto_close_completed_followups summary: %s", stats)
     return stats

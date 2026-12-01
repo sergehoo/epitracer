@@ -259,6 +259,42 @@ def test_retry_failed_button_only_relaunches_failures(client, superadmin, fake_s
     assert resp.json()["retrying"] == 0 and len(fake_send.calls) == 1
 
 
+def test_old_or_exhausted_failures_are_not_retried_automatically(fake_send, recipients):
+    """01/12 en production : des envois d'août (S33, S34) ont été relancés."""
+    old_report = _report(
+        period_start=timezone.now() - timedelta(days=100),
+        period_end=timezone.now() - timedelta(days=94),
+        generated_at=timezone.now() - timedelta(days=94),
+    )
+    report = _old_report()
+    dg = AutomatedReportRecipient.objects.get(email="dg@inhp.ci")
+    pf = AutomatedReportRecipient.objects.get(email="pf@inhp.ci")
+    stale = ReportDeliveryLog.objects.create(
+        report=old_report, recipient=dg, channel=Channel.SMS,
+        status=DeliveryStatus.FAILED, error_message="Connection timed out",
+    )
+    ReportDeliveryLog.objects.filter(pk=stale.pk).update(
+        created_at=timezone.now() - timedelta(days=94),
+    )
+    exhausted = ReportDeliveryLog.objects.create(
+        report=report, recipient=pf, channel=Channel.EMAIL, retry_count=3,
+        status=DeliveryStatus.FAILED, error_message="Connection timed out",
+    )
+
+    retry_failed_weekly_reports.apply()
+
+    assert fake_send.calls == []
+    stale.refresh_from_db()
+    exhausted.refresh_from_db()
+    assert stale.status == DeliveryStatus.FAILED and stale.retry_count == 0
+    assert exhausted.retry_count == 3
+
+    # Une demande explicite (« Réessayer les échecs ») reste possible.
+    ReportDeliveryLog.objects.filter(pk=stale.pk).update(status=DeliveryStatus.RETRYING)
+    retry_failed_weekly_reports.apply()
+    assert [c["channel"] for c in fake_send.calls] == ["sms"]
+
+
 def test_legacy_duplicates_count_once_and_only_latest_is_retried(fake_send, recipients):
     report = _report()
     pf = AutomatedReportRecipient.objects.get(email="pf@inhp.ci")

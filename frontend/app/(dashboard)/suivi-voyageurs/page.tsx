@@ -40,7 +40,25 @@ interface FollowupRow {
   has_symptoms: boolean;
   last_location_at: string | null;
   current_health_status: string;
+  /** Maladies suivies pour ce voyageur (une ligne par voyageur). */
+  diseases: string[];
+  status: string;
+  expected_end_on: string;
+  /** Date de fin dépassée sans clôture : à régulariser. */
+  overdue: boolean;
+  /** Motif de la revue sanitaire (clôture automatique bloquée). */
+  review_reason: string | null;
 }
+
+type FollowupTab = 'en_cours' | 'a_regulariser' | 'prolonges' | 'termines' | 'tous';
+
+const TAB_OPTIONS: { value: FollowupTab; label: string }[] = [
+  { value: 'en_cours', label: 'En cours' },
+  { value: 'a_regulariser', label: 'À régulariser' },
+  { value: 'prolonges', label: 'Prolongés' },
+  { value: 'termines', label: 'Terminés' },
+  { value: 'tous', label: 'Tous' },
+];
 
 const RISK_OPTIONS: { value: string; label: string; tone: string }[] = [
   { value: '',         label: 'Tous niveaux',  tone: 'bg-slate-100 text-slate-700' },
@@ -55,9 +73,13 @@ interface OverviewPayload {
     active: number;
     checked_today: number;
     missed_48h: number;
+    overdue?: number;
     open_alerts: number;
     with_recent_location: number;
   };
+  tab?: FollowupTab;
+  /** Voyageurs par onglet (un voyageur multimaladie compte pour un). */
+  tab_counts?: Record<FollowupTab, number>;
   rows: FollowupRow[];
   /** Nombre total de suivis correspondant aux filtres (toutes pages). */
   count: number;
@@ -97,6 +119,7 @@ export default function SuiviVoyageursPage() {
   const [selected, setSelected] = useState<Map<string, FollowupRow>>(new Map());
   const [page, setPage] = useState(1);
   const [ordering, setOrdering] = useState<Ordering>('day');
+  const [tab, setTab] = useState<FollowupTab>('en_cours');
   // Recherche envoyée au serveur après une courte pause de frappe.
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
@@ -113,7 +136,7 @@ export default function SuiviVoyageursPage() {
     setLoading(true);
     setError(null);
     try {
-      const params: Record<string, string | number> = { page, page_size: PAGE_SIZE, ordering };
+      const params: Record<string, string | number> = { page, page_size: PAGE_SIZE, ordering, tab };
       if (debouncedSearch) params.q = debouncedSearch;
       if (onlyMissed) params.missed = 1;
       if (arrivalFrom) params.arrival_from = arrivalFrom;
@@ -129,14 +152,14 @@ export default function SuiviVoyageursPage() {
     } finally {
       if (requestId === lastRequest.current) setLoading(false);
     }
-  }, [page, ordering, debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter]);
+  }, [page, ordering, tab, debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter]);
 
   useEffect(() => { load(); }, [load]);
 
   // Retour à la page 1 quand les filtres ou le tri changent
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter, ordering]);
+  }, [debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter, ordering, tab]);
 
   // Villes / communes / quartiers de tous les suivis actifs (fournis par l'API)
   const cityOptions = data?.city_options ?? [];
@@ -204,11 +227,36 @@ export default function SuiviVoyageursPage() {
 
       {/* KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <Kpi icon={<Users className="h-5 w-5" />} label="Voyageurs actifs" value={data?.kpis.active ?? '—'} color="emerald" />
+        <Kpi icon={<Users className="h-5 w-5" />} label="Voyageurs en cours de suivi" value={data?.kpis.active ?? '—'} color="emerald" />
         <Kpi icon={<Bell className="h-5 w-5" />} label="Check-ins reçus aujourd'hui" value={data?.kpis.checked_today ?? '—'} color="emerald" />
         <Kpi icon={<AlertTriangle className="h-5 w-5" />} label="Manqués (>48h)" value={data?.kpis.missed_48h ?? '—'} color="amber" />
         <Kpi icon={<Activity className="h-5 w-5" />} label="Alertes ouvertes" value={data?.kpis.open_alerts ?? '—'} color="rose" />
         <Kpi icon={<MapPin className="h-5 w-5" />} label="Avec position (7j)" value={data?.kpis.with_recent_location ?? '—'} color="slate" />
+      </div>
+
+      {/* Onglets du cycle de vie (comptés en voyageurs) */}
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Statut des suivis">
+        {TAB_OPTIONS.map((t) => (
+          <button
+            key={t.value}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.value}
+            onClick={() => setTab(t.value)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+              tab === t.value
+                ? 'bg-ciDark text-white border-ciDark'
+                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {t.label}
+            {data?.tab_counts && (
+              <span className={`ml-1.5 ${t.value === 'a_regulariser' && data.tab_counts[t.value] > 0 && tab !== t.value ? 'text-amber-600' : 'opacity-70'}`}>
+                {data.tab_counts[t.value].toLocaleString('fr-FR')}
+              </span>
+            )}
+          </button>
+        ))}
       </div>
 
       {/* Filtres */}
@@ -416,11 +464,36 @@ export default function SuiviVoyageursPage() {
                       {r.full_name}
                     </Link>
                     <div className="text-xs text-slate-500">{r.public_id} · {r.phone || '—'}</div>
+                    {r.diseases?.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {r.diseases.map((d) => (
+                          <span key={d} className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                            {d}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </Td>
                   <Td>
-                    <span className="px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 text-xs font-bold">
-                      J{r.day_index + 1} / {r.total_days + 1}
-                    </span>
+                    {r.overdue ? (
+                      <div className="space-y-1">
+                        <span
+                          className="inline-block px-2 py-1 rounded-md bg-amber-50 text-amber-800 text-xs font-bold"
+                          title={`Fin prévue le ${new Date(r.expected_end_on).toLocaleDateString('fr-FR')}`}
+                        >
+                          Échu le {new Date(r.expected_end_on).toLocaleDateString('fr-FR')}
+                        </span>
+                        {r.review_reason && (
+                          <div className="text-[11px] font-semibold text-rose-700">
+                            Revue sanitaire : {r.review_reason}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 text-xs font-bold">
+                        J{r.day_index + 1} / {r.total_days + 1}
+                      </span>
+                    )}
                   </Td>
                   <Td>{r.last_check_date ? new Date(r.last_check_date).toLocaleDateString('fr-FR') : '—'}</Td>
                   <Td>

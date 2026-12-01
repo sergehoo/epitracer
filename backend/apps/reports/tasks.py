@@ -204,6 +204,9 @@ STALE_GENERATION_AFTER = timedelta(hours=1)
 # Rapports récents dont l'envoi est (re)pris par la tâche périodique, au cas
 # où sa mise en file après génération aurait échoué.
 CATCH_UP_WINDOW = timedelta(hours=48)
+# Relance automatique réservée aux envois récents : un rapport hebdomadaire
+# plus ancien est périmé (seul « Réessayer les échecs » peut encore le relancer).
+AUTO_RETRY_WINDOW = timedelta(days=7)
 
 
 class _PiiInSmsError(Exception):
@@ -631,9 +634,13 @@ def retry_failed_weekly_reports(report_id: int | None = None) -> dict:
     reconciled = _reconcile_stale(now) if periodic else 0
     caught_up = _catch_up_recent_reports(now) if periodic else 0
 
+    # Relance demandée (« Réessayer les échecs ») : toujours traitée.
+    # Relance automatique : échec récent, sous la borne, à échéance.
     due = Q(status=DeliveryStatus.RETRYING) | Q(
         Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now),
         status=DeliveryStatus.FAILED,
+        retry_count__lt=MAX_AUTO_RETRIES,
+        created_at__gte=now - AUTO_RETRY_WINDOW,
     )
     candidates = _latest_logs(ReportDeliveryLog.objects.filter(due))
     if not periodic:

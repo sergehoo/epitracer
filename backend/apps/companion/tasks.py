@@ -415,8 +415,14 @@ def detect_missed_checkins(self, threshold_hours: int = 48) -> dict[str, int]:
     Envoie aussi un push de rappel doux (un seul, idempotent par jour).
     """
     from django.contrib.contenttypes.models import ContentType
+    from django.db.models import Q
 
-    from apps.quarantine.models import QuarantineRecord, QuarantineStatus
+    from apps.quarantine.lifecycle import (
+        MISSED_CHECKIN_ALERT_PREFIX,
+        UNRESOLVED_ALERT_STATUSES,
+        in_progress_q,
+    )
+    from apps.quarantine.models import QuarantineRecord
     from apps.surveillance.models import HealthAlert
 
     stats = {
@@ -431,9 +437,10 @@ def detect_missed_checkins(self, threshold_hours: int = 48) -> dict[str, int]:
 
     # Job toutes les 6 h + suivis multimaladies : la relance « Donnez-nous de
     # vos nouvelles » part au plus une fois par voyageur et par jour.
+    # Suivis échus exclus : plus de relance ni d'alerte après la date de fin.
     active_qs = (
         QuarantineRecord.objects.filter(
-            status__in=[QuarantineStatus.ACTIVE, QuarantineStatus.EXTENDED],
+            in_progress_q(today),
         )
         .select_related("traveler")
         .order_by("traveler_id", "-expected_end_on")
@@ -461,9 +468,15 @@ def detect_missed_checkins(self, threshold_hours: int = 48) -> dict[str, int]:
         stats["missed"] += 1
         handled.add(q.traveler_id)
 
-        # Idempotence : un seul "missed checkin" par voyageur par jour
-        alert_code = f"MISS-{q.traveler.public_id}-{date.today():%Y%m%d}"
-        if not HealthAlert.objects.filter(code=alert_code).exists():
+        # Une seule alerte « missed checkin » non résolue par voyageur (avant :
+        # une nouvelle chaque jour, d'où des centaines de milliers d'alertes).
+        alert_prefix = f"{MISSED_CHECKIN_ALERT_PREFIX}{q.traveler.public_id}-"
+        alert_code = f"{alert_prefix}{date.today():%Y%m%d}"
+        already_open = HealthAlert.objects.filter(
+            Q(code=alert_code)
+            | Q(code__startswith=alert_prefix, status__in=UNRESOLVED_ALERT_STATUSES),
+        ).exists()
+        if not already_open:
             HealthAlert.objects.create(
                 code=alert_code,
                 title=f"Aucune nouvelle depuis {threshold_hours}h — {q.traveler.public_id}",
