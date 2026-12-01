@@ -446,6 +446,10 @@ CELERY_TASK_ACKS_LATE = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_RESULT_EXTENDED = True
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
+# Garder LOGGING (ci-dessous) : sinon Celery retire le handler du logger
+# « celery » (propagate=False) et ses messages, erreurs fatales comprises,
+# ne s'affichent plus — un worker pouvait s'arrêter sans un mot.
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False
 # File par défaut consommée par le worker (et non « celery ») : une tâche sans
 # route explicite ne reste jamais en attente indéfiniment dans Redis.
 CELERY_TASK_DEFAULT_QUEUE = "default"

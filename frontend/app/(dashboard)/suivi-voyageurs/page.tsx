@@ -6,10 +6,11 @@
  * - KPIs du jour
  * - Filtres recherche + check-in manqué
  * - Sélection multiple → envoi de message groupé (SMS / WhatsApp)
- * - Pagination client (20 par page)
+ * - Pagination, filtres et tri côté serveur (20 par page) sur TOUS les suivis
+ *   actifs — l'API ne renvoyait que les 200 plus récents, tous à « J1 ».
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Activity, AlertTriangle, Bell, ChevronLeft, ChevronRight,
@@ -58,7 +59,19 @@ interface OverviewPayload {
     with_recent_location: number;
   };
   rows: FollowupRow[];
+  /** Nombre total de suivis correspondant aux filtres (toutes pages). */
+  count: number;
+  page: number;
+  page_size: number;
+  city_options: { value: string; label: string }[];
 }
+
+type Ordering = 'day' | 'recent';
+
+const ORDERING_OPTIONS: { value: Ordering; label: string }[] = [
+  { value: 'day', label: 'Jour le plus avancé' },
+  { value: 'recent', label: 'Plus récents' },
+];
 
 const FEELING_LABELS: Record<string, string> = {
   ok: 'Tout va bien',
@@ -80,123 +93,98 @@ export default function SuiviVoyageursPage() {
   const [riskFilter, setRiskFilter] = useState('');
   const [msgTarget, setMsgTarget] = useState<SendMessageTarget | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  // Sélection conservée d'une page à l'autre (lignes gardées pour l'envoi groupé).
+  const [selected, setSelected] = useState<Map<string, FollowupRow>>(new Map());
   const [page, setPage] = useState(1);
+  const [ordering, setOrdering] = useState<Ordering>('day');
+  // Recherche envoyée au serveur après une courte pause de frappe.
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  // Seule la dernière requête met la liste à jour (filtres changés en rafale).
+  const lastRequest = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++lastRequest.current;
     setLoading(true);
     setError(null);
     try {
-      const { data } = await api.get<OverviewPayload>('/admin/companion/followups/');
-      setData(data);
+      const params: Record<string, string | number> = { page, page_size: PAGE_SIZE, ordering };
+      if (debouncedSearch) params.q = debouncedSearch;
+      if (onlyMissed) params.missed = 1;
+      if (arrivalFrom) params.arrival_from = arrivalFrom;
+      if (arrivalTo) params.arrival_to = arrivalTo;
+      if (cityFilter) params.city = cityFilter;
+      if (riskFilter) params.risk = riskFilter;
+      const { data } = await api.get<OverviewPayload>('/admin/companion/followups/', { params });
+      if (requestId === lastRequest.current) setData(data);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Erreur de chargement');
+      if (requestId === lastRequest.current) {
+        setError(e instanceof Error ? e.message : 'Erreur de chargement');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === lastRequest.current) setLoading(false);
     }
-  }, []);
+  }, [page, ordering, debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter]);
 
   useEffect(() => { load(); }, [load]);
 
-  // Reset page + sélection quand les filtres changent
-  useEffect(() => { setPage(1); }, [search, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter]);
+  // Retour à la page 1 quand les filtres ou le tri changent
+  useEffect(() => {
+    setPage(1);
+  }, [debouncedSearch, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter, ordering]);
 
-  // Liste unique des villes/communes/quartiers présents — pour le menu de filtre
-  const cityOptions = useMemo(() => {
-    if (!data) return [];
-    const set = new Set<string>();
-    data.rows.forEach((r) => {
-      const key = [r.confinement_city, r.confinement_commune, r.confinement_neighborhood]
-        .filter(Boolean)
-        .join(' · ');
-      if (key) set.add(key);
-    });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'fr'));
-  }, [data]);
-
-  const filtered = useMemo(() => {
-    if (!data) return [];
-    const q = search.trim().toLowerCase();
-    const fromTs = arrivalFrom ? new Date(arrivalFrom + 'T00:00:00').getTime() : null;
-    const toTs = arrivalTo ? new Date(arrivalTo + 'T23:59:59').getTime() : null;
-    return data.rows.filter((r) => {
-      if (q) {
-        const hay = `${r.public_id} ${r.full_name} ${r.entry_point ?? ''} ${r.phone ?? ''} ${r.confinement_city ?? ''} ${r.confinement_commune ?? ''} ${r.confinement_neighborhood ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      if (onlyMissed) {
-        if (!r.last_check_date) return true;
-        const ageDays = (Date.now() - new Date(r.last_check_date).getTime()) / 86_400_000;
-        if (ageDays < 2) return false;
-      }
-      // Filtre période d'arrivée
-      if (fromTs || toTs) {
-        if (!r.arrival_date) return false;
-        const ts = new Date(r.arrival_date).getTime();
-        if (fromTs && ts < fromTs) return false;
-        if (toTs && ts > toTs) return false;
-      }
-      // Filtre ville/commune/quartier
-      if (cityFilter) {
-        const cityKey = [r.confinement_city, r.confinement_commune, r.confinement_neighborhood]
-          .filter(Boolean)
-          .join(' · ');
-        if (cityKey !== cityFilter) return false;
-      }
-      // Filtre niveau de criticité
-      if (riskFilter) {
-        if ((r.risk_level || 'low').toLowerCase() !== riskFilter) return false;
-      }
-      return true;
-    });
-  }, [data, search, onlyMissed, arrivalFrom, arrivalTo, cityFilter, riskFilter]);
+  // Villes / communes / quartiers de tous les suivis actifs (fournis par l'API)
+  const cityOptions = data?.city_options ?? [];
 
   const hasFilters = !!(search || onlyMissed || arrivalFrom || arrivalTo || cityFilter || riskFilter);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const total = data?.count ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const pageRows = useMemo(
-    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
-    [filtered, safePage],
-  );
+  const pageRows = data?.rows ?? [];
 
   const allPageSelected = pageRows.length > 0 && pageRows.every((r) => selected.has(r.public_id));
   const somePageSelected = pageRows.some((r) => selected.has(r.public_id));
 
   const togglePageSelection = () => {
-    const next = new Set(selected);
+    const next = new Map(selected);
     if (allPageSelected) {
       pageRows.forEach((r) => next.delete(r.public_id));
     } else {
-      pageRows.forEach((r) => next.add(r.public_id));
+      pageRows.forEach((r) => next.set(r.public_id, r));
     }
     setSelected(next);
   };
 
-  const toggleRow = (publicId: string) => {
-    const next = new Set(selected);
-    next.has(publicId) ? next.delete(publicId) : next.add(publicId);
+  const toggleRow = (row: FollowupRow) => {
+    const next = new Map(selected);
+    next.has(row.public_id) ? next.delete(row.public_id) : next.set(row.public_id, row);
     setSelected(next);
   };
 
-  const selectAllFiltered = () => {
-    setSelected(new Set(filtered.map((r) => r.public_id)));
+  const selectPage = () => {
+    const next = new Map(selected);
+    pageRows.forEach((r) => next.set(r.public_id, r));
+    setSelected(next);
   };
 
-  const clearSelection = () => setSelected(new Set());
+  const clearSelection = () => setSelected(new Map());
 
-  // Construit les cibles pour l'envoi groupé depuis la sélection
-  const bulkTargets = useMemo<BulkTarget[]>(() => {
-    if (!data) return [];
-    return data.rows
-      .filter((r) => selected.has(r.public_id))
-      .map((r) => ({
-        traveler_public_id: r.public_id,
-        full_name: r.full_name,
-        phone: r.phone,
-        first_name: r.full_name?.split(' ')[0],
-      }));
-  }, [data, selected]);
+  // Construit les cibles pour l'envoi groupé depuis la sélection (toutes pages)
+  const bulkTargets = useMemo<BulkTarget[]>(
+    () => Array.from(selected.values()).map((r) => ({
+      traveler_public_id: r.public_id,
+      full_name: r.full_name,
+      phone: r.phone,
+      first_name: r.full_name?.split(' ')[0],
+    })),
+    [selected],
+  );
 
   return (
     <div className="space-y-6">
@@ -279,7 +267,19 @@ export default function SuiviVoyageursPage() {
           >
             <option value="">Toutes villes / quartiers</option>
             {cityOptions.map((c) => (
-              <option key={c} value={c}>{c}</option>
+              <option key={c.value} value={c.value}>{c.label}</option>
+            ))}
+          </select>
+
+          {/* Tri */}
+          <select
+            className="select max-w-[220px] text-sm"
+            value={ordering}
+            onChange={(e) => setOrdering(e.target.value as Ordering)}
+            aria-label="Trier les suivis"
+          >
+            {ORDERING_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
             ))}
           </select>
 
@@ -333,10 +333,10 @@ export default function SuiviVoyageursPage() {
             </span>
             <button
               type="button"
-              onClick={selectAllFiltered}
+              onClick={selectPage}
               className="text-xs font-bold text-emerald-700 hover:underline"
             >
-              Tout sélectionner ({filtered.length})
+              Sélectionner la page ({pageRows.length})
             </button>
             <button
               type="button"
@@ -404,7 +404,7 @@ export default function SuiviVoyageursPage() {
                     <input
                       type="checkbox"
                       checked={isSelected}
-                      onChange={() => toggleRow(r.public_id)}
+                      onChange={() => toggleRow(r)}
                       aria-label={`Sélectionner ${r.full_name}`}
                     />
                   </td>
@@ -480,10 +480,10 @@ export default function SuiviVoyageursPage() {
         </div>
 
         {/* Pagination */}
-        {!loading && !error && filtered.length > 0 && (
+        {!loading && !error && total > 0 && (
           <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800 px-4 py-3 text-sm">
             <div className="text-xs text-slate-500">
-              {filtered.length} voyageur(s) · page {safePage} / {totalPages}
+              {total} voyageur(s) · page {safePage} / {totalPages}
               {selected.size > 0 && (
                 <span className="ml-2 text-emerald-700 dark:text-emerald-400 font-semibold">
                   · {selected.size} sélectionné(s)
@@ -552,7 +552,7 @@ export default function SuiviVoyageursPage() {
         onSent={(sent, failed) => {
           if (failed === 0) {
             // Tout est OK → on clear la sélection pour repartir propre
-            setSelected(new Set());
+            setSelected(new Map());
           }
         }}
       />

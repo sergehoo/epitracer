@@ -48,13 +48,126 @@ def _client_ip(request) -> str | None:
 # ============================================================================
 
 
+FOLLOWUPS_PAGE_SIZE = 20
+FOLLOWUPS_MAX_PAGE_SIZE = 100
+# « day » : jour le plus avancé d'abord (début de suivi le plus ancien) ;
+# « recent » : suivis ouverts le plus récemment d'abord.
+FOLLOWUPS_ORDERINGS = {
+    "day": ("started_on", "pk"),
+    "recent": ("-started_on", "-pk"),
+}
+CITY_KEY_SEPARATOR = "|"
+
+
+def _int_param(request, name: str, default: int, *, lo: int, hi: int) -> int:
+    try:
+        value = int(request.query_params.get(name) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
+def _date_param(request, name: str):
+    raw = (request.query_params.get(name) or "").strip()
+    try:
+        return date.fromisoformat(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def _filter_followups(qs, request, *, cutoff_48h):
+    """Filtres de la liste, appliqués en SQL sur tous les suivis actifs."""
+    params = request.query_params
+    search = (params.get("q") or "").strip()
+    if search:
+        qs = qs.filter(
+            Q(traveler__public_id__icontains=search)
+            | Q(traveler__first_name__icontains=search)
+            | Q(traveler__last_name__icontains=search)
+            | Q(traveler__phone_mobile__icontains=search)
+            | Q(traveler__entry_point__name__icontains=search)
+            | Q(traveler__confinement_city__icontains=search)
+            | Q(traveler__confinement_commune__icontains=search)
+            | Q(traveler__confinement_neighborhood__icontains=search)
+        )
+    if params.get("missed") in ("1", "true"):
+        # Même définition que l'indicateur « Manqués (>48h) ».
+        qs = qs.filter(Q(last_check_date__lt=cutoff_48h) | Q(last_check_date__isnull=True))
+    arrival_from = _date_param(request, "arrival_from")
+    arrival_to = _date_param(request, "arrival_to")
+    if arrival_from:
+        qs = qs.filter(traveler__arrival_date__gte=arrival_from)
+    if arrival_to:
+        qs = qs.filter(traveler__arrival_date__lte=arrival_to)
+    city = params.get("city") or ""
+    if city.count(CITY_KEY_SEPARATOR) == 2:
+        for field, value in zip(
+            ("confinement_city", "confinement_commune", "confinement_neighborhood"),
+            city.split(CITY_KEY_SEPARATOR),
+            strict=True,
+        ):
+            qs = qs.filter(**{f"traveler__{field}": value})
+    risk = (params.get("risk") or "").lower()
+    if risk == "low":
+        qs = qs.filter(Q(last_risk_level__iexact="low") | Q(last_risk_level__isnull=True))
+    elif risk:
+        qs = qs.filter(last_risk_level__iexact=risk)
+    return qs
+
+
+def _city_options(qs) -> list[dict]:
+    combos = (
+        qs.order_by()
+        .values_list(
+            "traveler__confinement_city",
+            "traveler__confinement_commune",
+            "traveler__confinement_neighborhood",
+        )
+        .distinct()
+    )
+    options = []
+    for parts in combos[:1000]:
+        parts = [p or "" for p in parts]
+        label = " · ".join(p for p in parts if p)
+        if label:
+            options.append({"value": CITY_KEY_SEPARATOR.join(parts), "label": label})
+    return sorted(options, key=lambda o: o["label"].lower())
+
+
+def _followup_row(q, today) -> dict:
+    t = q.traveler
+    feeling = (q.last_check_details or {}).get("feeling") if q.last_check_details else None
+    return {
+        "public_id": t.public_id,
+        "full_name": t.full_name,
+        "phone": t.phone_mobile,
+        "entry_point": t.entry_point.name if t.entry_point else None,
+        "arrival_date": t.arrival_date,
+        "confinement_city": t.confinement_city or None,
+        "confinement_commune": t.confinement_commune or None,
+        "confinement_neighborhood": t.confinement_neighborhood or None,
+        "risk_level": (getattr(q, "last_risk_level", None) or "low"),
+        "started_on": q.started_on,
+        "day_index": max(0, (today - q.started_on).days),
+        "total_days": (q.expected_end_on - q.started_on).days,
+        "last_check_date": q.last_check_date,
+        "last_check_feeling": feeling,
+        "has_symptoms": bool(q.last_check_has_symptoms),
+        "last_location_at": q.last_location_at,
+        "current_health_status": t.current_health_status,
+    }
+
+
 class FollowupsOverviewView(APIView):
     """GET /api/v1/admin/companion/followups/
 
     Renvoie :
     - KPIs : total actifs, check-ins reçus aujourd'hui, manqués 48h,
       alertes ouvertes, voyageurs avec localisation récente.
-    - Liste des voyageurs en suivi actif (paginée côté front).
+    - Liste paginée côté serveur des suivis actifs (`count`, `rows`) :
+      page, page_size, q, missed, arrival_from, arrival_to, city, risk,
+      ordering (day | recent). Avant : seuls les 200 suivis les plus récents
+      étaient renvoyés, d'où une liste toujours à « J1 ».
     """
 
     permission_classes = [IsAuthenticatedAndActive, HasRole]
@@ -94,7 +207,6 @@ class FollowupsOverviewView(APIView):
                 last_location_at=Subquery(last_ping_sq.values("captured_at")[:1]),
                 last_risk_level=Subquery(last_investigation_sq.values("risk_level")[:1]),
             )
-            .order_by("-started_on")
         )
 
         # KPIs en 1 agrégat (sans matérialiser le queryset complet)
@@ -118,35 +230,32 @@ class FollowupsOverviewView(APIView):
             .count(),
         }
 
-        # Liste (limitée à 200) — itération sur queryset annoté → 1 SQL
-        rows = []
-        for q in active[:200]:
-            t = q.traveler
-            day_index = max(0, (today - q.started_on).days)
-            feeling = (q.last_check_details or {}).get("feeling") if q.last_check_details else None
-            rows.append(
-                {
-                    "public_id": t.public_id,
-                    "full_name": t.full_name,
-                    "phone": t.phone_mobile,
-                    "entry_point": t.entry_point.name if t.entry_point else None,
-                    "arrival_date": t.arrival_date,
-                    "confinement_city": t.confinement_city or None,
-                    "confinement_commune": t.confinement_commune or None,
-                    "confinement_neighborhood": t.confinement_neighborhood or None,
-                    "risk_level": (getattr(q, "last_risk_level", None) or "low"),
-                    "started_on": q.started_on,
-                    "day_index": day_index,
-                    "total_days": (q.expected_end_on - q.started_on).days,
-                    "last_check_date": q.last_check_date,
-                    "last_check_feeling": feeling,
-                    "has_symptoms": bool(q.last_check_has_symptoms),
-                    "last_location_at": q.last_location_at,
-                    "current_health_status": t.current_health_status,
-                }
-            )
+        filtered = _filter_followups(active, request, cutoff_48h=cutoff_48h)
+        ordering = request.query_params.get("ordering") or "day"
+        filtered = filtered.order_by(*FOLLOWUPS_ORDERINGS.get(ordering, FOLLOWUPS_ORDERINGS["day"]))
+        count = filtered.count()
+        page_size = _int_param(
+            request,
+            "page_size",
+            FOLLOWUPS_PAGE_SIZE,
+            lo=1,
+            hi=FOLLOWUPS_MAX_PAGE_SIZE,
+        )
+        last_page = max(1, -(-count // page_size))
+        page = _int_param(request, "page", 1, lo=1, hi=last_page)
+        offset = (page - 1) * page_size
+        rows = [_followup_row(q, today) for q in filtered[offset : offset + page_size]]
 
-        return Response({"kpis": kpis, "rows": rows})
+        return Response(
+            {
+                "kpis": kpis,
+                "count": count,
+                "page": page,
+                "page_size": page_size,
+                "rows": rows,
+                "city_options": _city_options(active),
+            }
+        )
 
 
 # ============================================================================
