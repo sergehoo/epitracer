@@ -23,15 +23,20 @@ ALERT_LABELS = dict(PublicAlertLevel.choices)
 # Valeurs fixes en anglais (aucun catalogue gettext n'est livré ; `?lang=en` ne les traduisait pas).
 LABELS_EN = {
     "alert": {
-        PublicAlertLevel.NORMAL: "Watch", PublicAlertLevel.MODERATE: "Vigilance",
-        PublicAlertLevel.HIGH: "Alert", PublicAlertLevel.CRITICAL: "Health emergency",
+        PublicAlertLevel.NORMAL: "Watch",
+        PublicAlertLevel.MODERATE: "Vigilance",
+        PublicAlertLevel.HIGH: "Alert",
+        PublicAlertLevel.CRITICAL: "Health emergency",
     },
     "transmission": {
-        TransmissionMode.AIRBORNE: "Airborne", TransmissionMode.DROPLET: "Droplets",
+        TransmissionMode.AIRBORNE: "Airborne",
+        TransmissionMode.DROPLET: "Droplets",
         TransmissionMode.CONTACT: "Direct/indirect contact",
         TransmissionMode.VECTOR: "Vector-borne",
-        TransmissionMode.SEXUAL: "Sexual", TransmissionMode.FECAL_ORAL: "Faecal-oral",
-        TransmissionMode.BLOOD: "Blood-borne", TransmissionMode.OTHER: "Other",
+        TransmissionMode.SEXUAL: "Sexual",
+        TransmissionMode.FECAL_ORAL: "Faecal-oral",
+        TransmissionMode.BLOOD: "Blood-borne",
+        TransmissionMode.OTHER: "Other",
     },
 }
 
@@ -227,8 +232,15 @@ class ScreeningDiseaseSerializer(serializers.ModelSerializer):
     class Meta:
         model = Disease
         fields = [
-            "code", "name", "slug", "contact_exposures", "specific_exposures",
-            "ask_specific_exposures", "risk_countries", "followup_days", "daily_checkin",
+            "code",
+            "name",
+            "slug",
+            "contact_exposures",
+            "specific_exposures",
+            "ask_specific_exposures",
+            "risk_countries",
+            "followup_days",
+            "daily_checkin",
         ]
 
     def _exposures(self, obj, contact: bool):

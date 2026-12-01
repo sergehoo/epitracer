@@ -16,6 +16,7 @@ Application (idempotente, rejouable) :
 Aucune donnée n'est supprimée ; les autres alertes (médicales, arrivée depuis un
 pays à risque…) ne sont jamais modifiées.
 """
+
 from __future__ import annotations
 
 from collections import Counter
@@ -56,8 +57,14 @@ def _obsolete_alerts(today) -> dict[int, str]:
     ongoing_records = {str(pk) for pk in ongoing.values_list("pk", flat=True)}
     plan: dict[int, str] = {}
     seen: set[tuple[str, str]] = set()
-    rows = _checkin_alerts().order_by("target_id", "-created_at", "-pk").values_list(
-        "pk", "code", "target_id",
+    rows = (
+        _checkin_alerts()
+        .order_by("target_id", "-created_at", "-pk")
+        .values_list(
+            "pk",
+            "code",
+            "target_id",
+        )
     )
     for pk, code, target in rows.iterator(chunk_size=5000):
         legacy = code == LEGACY_MISSED_CHECK_ALERT_CODE
@@ -76,16 +83,23 @@ def _snapshot(today) -> dict[str, int]:
     from apps.surveillance.models import HealthAlert
 
     due = QuarantineRecord.objects.filter(status__in=OPEN_STATUSES, expected_end_on__lte=today)
-    reviewed = FollowUpAction.objects.filter(
-        followup_case__in=due, metadata__kind="closure_blocked",
-    ).values("followup_case").distinct()
+    reviewed = (
+        FollowUpAction.objects.filter(
+            followup_case__in=due,
+            metadata__kind="closure_blocked",
+        )
+        .values("followup_case")
+        .distinct()
+    )
     unresolved = HealthAlert.objects.filter(status__in=UNRESOLVED_ALERT_STATUSES)
     return {
         "suivis ouverts à échéance": due.count(),
         "  voyageurs concernés": due.values("traveler").distinct().count(),
         "  dont déjà en revue sanitaire": reviewed.count(),
         "voyageurs en cours de suivi": QuarantineRecord.objects.filter(in_progress_q(today))
-        .values("traveler").distinct().count(),
+        .values("traveler")
+        .distinct()
+        .count(),
         "alertes non résolues (toutes)": unresolved.count(),
         "  dont check-in manqué": _checkin_alerts().count(),
     }
@@ -99,11 +113,13 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
-            "--apply", action="store_true",
+            "--apply",
+            action="store_true",
             help="Appliquer les changements (sinon simple simulation).",
         )
         parser.add_argument(
-            "--confirm", default="",
+            "--confirm",
+            default="",
             help=f"Confirmation non interactive : --confirm {CONFIRMATION_WORD}",
         )
 
@@ -116,7 +132,8 @@ class Command(BaseCommand):
 
         due = list(
             QuarantineRecord.objects.filter(status__in=OPEN_STATUSES, expected_end_on__lte=today)
-            .select_related("traveler", "disease").order_by("pk"),
+            .select_related("traveler", "disease")
+            .order_by("pk"),
         )
         followup_plan = Counter()
         for case in due:
@@ -134,18 +151,22 @@ class Command(BaseCommand):
             self.stdout.write("  rien à régulariser.")
 
         if not opts["apply"]:
-            self.stdout.write(self.style.WARNING(
-                "\nSimulation : aucune modification. Relancer avec --apply pour appliquer.",
-            ))
+            self.stdout.write(
+                self.style.WARNING(
+                    "\nSimulation : aucune modification. Relancer avec --apply pour appliquer.",
+                )
+            )
             return
         self._confirm(opts["confirm"])
 
         outcomes = self._apply_followups(due)
         resolved = self._apply_alerts(alert_plan, today)
-        self.stdout.write(self.style.SUCCESS(
-            f"\nAppliqué : {outcomes.get('closed', 0)} suivi(s) clôturé(s), "
-            f"{outcomes.get('review', 0)} en revue sanitaire, {resolved} alerte(s) résolue(s).",
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"\nAppliqué : {outcomes.get('closed', 0)} suivi(s) clôturé(s), "
+                f"{outcomes.get('review', 0)} en revue sanitaire, {resolved} alerte(s) résolue(s).",
+            )
+        )
         self._print("Bilan après", _snapshot(today))
 
     def _confirm(self, given: str) -> None:
@@ -178,8 +199,9 @@ class Command(BaseCommand):
         for start in range(0, len(ids), 1000):
             with transaction.atomic():
                 batch = list(
-                    HealthAlert.objects.select_for_update()
-                    .filter(pk__in=ids[start:start + 1000], status__in=UNRESOLVED_ALERT_STATUSES),
+                    HealthAlert.objects.select_for_update().filter(
+                        pk__in=ids[start : start + 1000], status__in=UNRESOLVED_ALERT_STATUSES
+                    ),
                 )
                 now = timezone.now()
                 for alert in batch:

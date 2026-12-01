@@ -13,6 +13,7 @@ Contrôle centralisé (DEFAULT_AUTHENTICATION_CLASSES), sans toucher aux vues :
    MFA) et les API publiques répondent ; les autres renvoient 403
    `password_change_required`.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -68,8 +69,11 @@ def _allowed_while_change_pending(request) -> bool:
 
     view = (getattr(request, "parser_context", None) or {}).get("view")
     allowed = (
-        views.MeView | views.ChangePasswordView
-        | views.MFASetupView | views.MFAVerifyView | views.MfaEmailEnableView
+        views.MeView
+        | views.ChangePasswordView
+        | views.MFASetupView
+        | views.MFAVerifyView
+        | views.MfaEmailEnableView
     )
     if isinstance(view, allowed):
         return True

@@ -4,6 +4,7 @@ La date de fin (`expected_end_on`) est fixée à l'ouverture selon le protocole 
 la maladie et repoussée en cas de prolongation : c'est elle, et non une durée
 codée en dur, qui dit si un suivi est échu.
 """
+
 from __future__ import annotations
 
 from django.db.models import Q
@@ -12,7 +13,9 @@ from .models import QuarantineStatus
 
 OPEN_STATUSES = (QuarantineStatus.ACTIVE, QuarantineStatus.EXTENDED)
 CLOSED_STATUSES = (
-    QuarantineStatus.COMPLETED, QuarantineStatus.BROKEN, QuarantineStatus.CANCELLED,
+    QuarantineStatus.COMPLETED,
+    QuarantineStatus.BROKEN,
+    QuarantineStatus.CANCELLED,
 )
 
 # Alertes « check-in manqué » (opérationnelles, jamais médicales) :
@@ -52,7 +55,8 @@ def missed_checkin_q(cutoff) -> Q:
     """Aucun check-in depuis la date `cutoff` (un suivi qui vient de débuter n'est
     pas « manqué »). Requiert l'annotation `last_check_date`."""
     return Q(last_check_date__lt=cutoff) | Q(
-        last_check_date__isnull=True, started_on__lt=cutoff,
+        last_check_date__isnull=True,
+        started_on__lt=cutoff,
     )
 
 

@@ -1,4 +1,5 @@
 """Tâches Celery du module quarantaine."""
+
 from __future__ import annotations
 
 from datetime import timedelta
@@ -51,7 +52,8 @@ def detect_missed_checks(grace_hours: int = 36):
         if last_check is None and qr.started_on >= threshold:
             continue
         if HealthAlert.objects.filter(
-            code=LEGACY_MISSED_CHECK_ALERT_CODE, target_id=str(qr.pk),
+            code=LEGACY_MISSED_CHECK_ALERT_CODE,
+            target_id=str(qr.pk),
             status__in=UNRESOLVED_ALERT_STATUSES,
         ).exists():
             continue

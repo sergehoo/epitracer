@@ -8,20 +8,18 @@ ENTRY_POINT, BORDER_AGENT, FIELD_AGENT.
 CHAQUE accès à des données de localisation est journalisé via
 `services.log_data_access()` (DataAccessLog) pour audit.
 """
+
 from __future__ import annotations
 
 from datetime import date, timedelta
 
-from django.db.models import Exists, F, Max, OuterRef, Q, Subquery
+from django.db.models import OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
-from rest_framework import status as http_status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.models import RoleCode
 from apps.core.permissions import HasRole, IsAuthenticatedAndActive
-from apps.travelers.models import Traveler
-
 from apps.medical.models import FollowUpAction
 from apps.quarantine.lifecycle import (
     OPEN_STATUSES,
@@ -33,15 +31,19 @@ from apps.quarantine.lifecycle import (
     review_reason_label,
     tab_q,
 )
+from apps.travelers.models import Traveler
 
 from . import services
 from .models import DataAccessLog, TravelerLocationPing
 
-
 ALLOWED_ROLES = [
-    RoleCode.NATIONAL_ADMIN, RoleCode.MINISTRY, RoleCode.INHP,
-    RoleCode.DISTRICT, RoleCode.ENTRY_POINT,
-    RoleCode.BORDER_AGENT, RoleCode.FIELD_AGENT,
+    RoleCode.NATIONAL_ADMIN,
+    RoleCode.MINISTRY,
+    RoleCode.INHP,
+    RoleCode.DISTRICT,
+    RoleCode.ENTRY_POINT,
+    RoleCode.BORDER_AGENT,
+    RoleCode.FIELD_AGENT,
 ]
 
 
@@ -112,7 +114,8 @@ def _filter_followups(qs, request, *, cutoff_48h):
     if city.count(CITY_KEY_SEPARATOR) == 2:
         for field, value in zip(
             ("confinement_city", "confinement_commune", "confinement_neighborhood"),
-            city.split(CITY_KEY_SEPARATOR), strict=True,
+            city.split(CITY_KEY_SEPARATOR),
+            strict=True,
         ):
             qs = qs.filter(**{f"traveler__{field}": value})
     risk = (params.get("risk") or "").lower()
@@ -127,7 +130,8 @@ def _city_options(qs) -> list[dict]:
     combos = (
         qs.order_by()
         .values_list(
-            "traveler__confinement_city", "traveler__confinement_commune",
+            "traveler__confinement_city",
+            "traveler__confinement_commune",
             "traveler__confinement_neighborhood",
         )
         .distinct()
@@ -200,35 +204,27 @@ class FollowupsOverviewView(APIView):
 
         from apps.ebola.models import EbolaInvestigation
 
-        last_check_sq = (
-            DailyCheck.objects.filter(quarantine=OuterRef("pk"))
-            .order_by("-check_date")
+        last_check_sq = DailyCheck.objects.filter(quarantine=OuterRef("pk")).order_by("-check_date")
+        last_ping_sq = TravelerLocationPing.objects.filter(traveler=OuterRef("traveler")).order_by(
+            "-captured_at"
         )
-        last_ping_sq = (
-            TravelerLocationPing.objects.filter(traveler=OuterRef("traveler"))
-            .order_by("-captured_at")
-        )
-        last_investigation_sq = (
-            EbolaInvestigation.objects.filter(traveler=OuterRef("traveler"))
-            .order_by("-created_at")
-        )
+        last_investigation_sq = EbolaInvestigation.objects.filter(
+            traveler=OuterRef("traveler")
+        ).order_by("-created_at")
 
-        last_review_sq = (
-            FollowUpAction.objects.filter(
-                followup_case=OuterRef("pk"), metadata__kind="closure_blocked",
-            ).order_by("-performed_at")
-        )
-        base = (
-            QuarantineRecord.objects
-            .select_related("traveler", "traveler__entry_point", "disease")
-            .annotate(
-                last_check_date=Subquery(last_check_sq.values("check_date")[:1]),
-                last_check_has_symptoms=Subquery(last_check_sq.values("has_symptoms")[:1]),
-                last_check_details=Subquery(last_check_sq.values("symptoms_details")[:1]),
-                last_location_at=Subquery(last_ping_sq.values("captured_at")[:1]),
-                last_risk_level=Subquery(last_investigation_sq.values("risk_level")[:1]),
-                review_reason=Subquery(last_review_sq.values("metadata__reason")[:1]),
-            )
+        last_review_sq = FollowUpAction.objects.filter(
+            followup_case=OuterRef("pk"),
+            metadata__kind="closure_blocked",
+        ).order_by("-performed_at")
+        base = QuarantineRecord.objects.select_related(
+            "traveler", "traveler__entry_point", "disease"
+        ).annotate(
+            last_check_date=Subquery(last_check_sq.values("check_date")[:1]),
+            last_check_has_symptoms=Subquery(last_check_sq.values("has_symptoms")[:1]),
+            last_check_details=Subquery(last_check_sq.values("symptoms_details")[:1]),
+            last_location_at=Subquery(last_ping_sq.values("captured_at")[:1]),
+            last_risk_level=Subquery(last_investigation_sq.values("risk_level")[:1]),
+            review_reason=Subquery(last_review_sq.values("metadata__reason")[:1]),
         )
 
         def travelers(qs) -> int:
@@ -245,9 +241,10 @@ class FollowupsOverviewView(APIView):
             "open_alerts": HealthAlert.objects.filter(
                 status__in=UNRESOLVED_ALERT_STATUSES,
             ).count(),
-            "with_recent_location": TravelerLocationPing.objects
-                .filter(captured_at__gte=cutoff_7d)
-                .values("traveler").distinct().count(),
+            "with_recent_location": TravelerLocationPing.objects.filter(captured_at__gte=cutoff_7d)
+            .values("traveler")
+            .distinct()
+            .count(),
         }
         tab_counts = {tab: travelers(base.filter(tab_q(tab, today))) for tab in TABS}
 
@@ -258,7 +255,8 @@ class FollowupsOverviewView(APIView):
         # Une ligne par voyageur : son suivi qui se termine le plus tard.
         representatives = (
             filtered.order_by("traveler_id", "-expected_end_on", "-pk")
-            .distinct("traveler_id").values("pk")
+            .distinct("traveler_id")
+            .values("pk")
         )
         ordering = request.query_params.get("ordering") or "day"
         listed = base.filter(pk__in=Subquery(representatives)).order_by(
@@ -266,31 +264,38 @@ class FollowupsOverviewView(APIView):
         )
         count = listed.count()
         page_size = _int_param(
-            request, "page_size", FOLLOWUPS_PAGE_SIZE, lo=1, hi=FOLLOWUPS_MAX_PAGE_SIZE,
+            request,
+            "page_size",
+            FOLLOWUPS_PAGE_SIZE,
+            lo=1,
+            hi=FOLLOWUPS_MAX_PAGE_SIZE,
         )
         last_page = max(1, -(-count // page_size))
         page = _int_param(request, "page", 1, lo=1, hi=last_page)
         offset = (page - 1) * page_size
-        page_cases = list(listed[offset:offset + page_size])
+        page_cases = list(listed[offset : offset + page_size])
         diseases: dict[int, list[str]] = {}
         for traveler_id, code in (
             filtered.filter(traveler_id__in=[c.traveler_id for c in page_cases])
-            .order_by("disease__code").values_list("traveler_id", "disease__code")
+            .order_by("disease__code")
+            .values_list("traveler_id", "disease__code")
         ):
             if code not in diseases.setdefault(traveler_id, []):
                 diseases[traveler_id].append(code)
         rows = [_followup_row(q, today, diseases.get(q.traveler_id, [])) for q in page_cases]
 
-        return Response({
-            "kpis": kpis,
-            "tab": tab,
-            "tab_counts": tab_counts,
-            "count": count,
-            "page": page,
-            "page_size": page_size,
-            "rows": rows,
-            "city_options": _city_options(in_tab),
-        })
+        return Response(
+            {
+                "kpis": kpis,
+                "tab": tab,
+                "tab_counts": tab_counts,
+                "count": count,
+                "page": page,
+                "page_size": page_size,
+                "rows": rows,
+                "city_options": _city_options(in_tab),
+            }
+        )
 
 
 # ============================================================================
@@ -312,7 +317,9 @@ class TravelerLocationsView(APIView):
         traveler = get_object_or_404(Traveler, public_id=public_id)
 
         services.log_data_access(
-            traveler=traveler, user=request.user, resource="location",
+            traveler=traveler,
+            user=request.user,
+            resource="location",
             reason=request.query_params.get("reason", "Consultation suivi"),
             ip=_client_ip(request),
             user_agent=request.META.get("HTTP_USER_AGENT", ""),
@@ -339,11 +346,13 @@ class TravelerLocationsView(APIView):
             }
             for p in qs[:500]
         ]
-        return Response({
-            "traveler": {"public_id": traveler.public_id, "full_name": traveler.full_name},
-            "count": len(pings),
-            "pings": pings,
-        })
+        return Response(
+            {
+                "traveler": {"public_id": traveler.public_id, "full_name": traveler.full_name},
+                "count": len(pings),
+                "pings": pings,
+            }
+        )
 
 
 class TravelerAccessLogView(APIView):
@@ -371,7 +380,9 @@ class TravelerAccessLogView(APIView):
             }
             for log in qs[:300]
         ]
-        return Response({"traveler": {"public_id": traveler.public_id}, "count": len(rows), "rows": rows})
+        return Response(
+            {"traveler": {"public_id": traveler.public_id}, "count": len(rows), "rows": rows}
+        )
 
 
 # ============================================================================
@@ -402,15 +413,17 @@ class ActiveFollowupsMapView(APIView):
             last_ping = t.location_pings.order_by("-captured_at").first()
             if not last_ping:
                 continue
-            markers.append({
-                "public_id": t.public_id,
-                "full_name": t.full_name,
-                "latitude": float(last_ping.latitude),
-                "longitude": float(last_ping.longitude),
-                "captured_at": last_ping.captured_at,
-                "event_type": last_ping.event_type,
-                "health_status": t.current_health_status,
-            })
+            markers.append(
+                {
+                    "public_id": t.public_id,
+                    "full_name": t.full_name,
+                    "latitude": float(last_ping.latitude),
+                    "longitude": float(last_ping.longitude),
+                    "captured_at": last_ping.captured_at,
+                    "event_type": last_ping.event_type,
+                    "health_status": t.current_health_status,
+                }
+            )
 
         return Response({"count": len(markers), "markers": markers})
 
@@ -439,7 +452,9 @@ class GlobalAuditLogView(APIView):
 
     permission_classes = [IsAuthenticatedAndActive, HasRole]
     required_roles = [
-        RoleCode.NATIONAL_ADMIN, RoleCode.MINISTRY, RoleCode.INHP,
+        RoleCode.NATIONAL_ADMIN,
+        RoleCode.MINISTRY,
+        RoleCode.INHP,
     ]
 
     def get(self, request):
@@ -469,10 +484,8 @@ class GlobalAuditLogView(APIView):
 
         # --- 1. DataAccessLog ----------------------------------------------
         if not source or source == "data_access":
-            qs = (
-                DataAccessLog.objects
-                .select_related("accessed_by", "traveler")
-                .order_by("-created_at")
+            qs = DataAccessLog.objects.select_related("accessed_by", "traveler").order_by(
+                "-created_at"
             )
             if traveler_pid:
                 qs = qs.filter(traveler__public_id=traveler_pid)
@@ -488,32 +501,32 @@ class GlobalAuditLogView(APIView):
                     | Q(accessed_by__username__icontains=q)
                 )
             for r in qs[:500]:
-                items.append({
-                    "id": f"data_{r.pk}",
-                    "source": "data_access",
-                    "occurred_at": r.created_at,
-                    "user_label": (r.accessed_by.email if r.accessed_by else "—"),
-                    "user_role": r.accessed_by_role or "",
-                    "action": r.get_resource_display(),
-                    "action_code": (r.resource or "").lower(),
-                    "target": (r.traveler.public_id if r.traveler else "—"),
-                    "target_kind": "traveler",
-                    "reason": r.reason or "",
-                    "ip_address": r.ip_address,
-                    "user_agent": getattr(r, "user_agent", "") or "",
-                    "payload": {},
-                    "request_id": "",
-                    "severity": "info",
-                    "ok": True,
-                })
+                items.append(
+                    {
+                        "id": f"data_{r.pk}",
+                        "source": "data_access",
+                        "occurred_at": r.created_at,
+                        "user_label": (r.accessed_by.email if r.accessed_by else "—"),
+                        "user_role": r.accessed_by_role or "",
+                        "action": r.get_resource_display(),
+                        "action_code": (r.resource or "").lower(),
+                        "target": (r.traveler.public_id if r.traveler else "—"),
+                        "target_kind": "traveler",
+                        "reason": r.reason or "",
+                        "ip_address": r.ip_address,
+                        "user_agent": getattr(r, "user_agent", "") or "",
+                        "payload": {},
+                        "request_id": "",
+                        "severity": "info",
+                        "ok": True,
+                    }
+                )
 
         # --- 2. PassVerificationLog (scans QR) -----------------------------
         if not source or source == "pass_scan":
-            qs = (
-                PassVerificationLog.objects
-                .select_related("verified_by", "pass_obj", "pass_obj__traveler", "entry_point")
-                .order_by("-verified_at")
-            )
+            qs = PassVerificationLog.objects.select_related(
+                "verified_by", "pass_obj", "pass_obj__traveler", "entry_point"
+            ).order_by("-verified_at")
             if traveler_pid:
                 qs = qs.filter(pass_obj__traveler__public_id=traveler_pid)
             if date_from:
@@ -527,40 +540,36 @@ class GlobalAuditLogView(APIView):
                     | Q(verified_by__email__icontains=q)
                 )
             for r in qs[:500]:
-                pid = (
-                    r.pass_obj.traveler.public_id
-                    if r.pass_obj and r.pass_obj.traveler else None
+                pid = r.pass_obj.traveler.public_id if r.pass_obj and r.pass_obj.traveler else None
+                items.append(
+                    {
+                        "id": f"scan_{r.pk}",
+                        "source": "pass_scan",
+                        "occurred_at": r.verified_at,
+                        "user_label": (r.verified_by.email if r.verified_by else "Agent terrain"),
+                        "user_role": "",
+                        "action": ("Scan QR valide" if r.is_valid else "Scan QR refusé"),
+                        "action_code": "scan_ok" if r.is_valid else "scan_denied",
+                        "target": pid or r.pass_number,
+                        "target_kind": "pass",
+                        "reason": r.reason or "",
+                        "ip_address": None,
+                        "entry_point": (r.entry_point.name if r.entry_point else None),
+                        "pass_number": r.pass_number,
+                        "user_agent": getattr(r, "user_agent", "") or "",
+                        "payload": {},
+                        "request_id": "",
+                        "severity": "success" if r.is_valid else "danger",
+                        "ok": bool(r.is_valid),
+                    }
                 )
-                items.append({
-                    "id": f"scan_{r.pk}",
-                    "source": "pass_scan",
-                    "occurred_at": r.verified_at,
-                    "user_label": (r.verified_by.email if r.verified_by else "Agent terrain"),
-                    "user_role": "",
-                    "action": ("Scan QR valide" if r.is_valid else "Scan QR refusé"),
-                    "action_code": "scan_ok" if r.is_valid else "scan_denied",
-                    "target": pid or r.pass_number,
-                    "target_kind": "pass",
-                    "reason": r.reason or "",
-                    "ip_address": None,
-                    "entry_point": (r.entry_point.name if r.entry_point else None),
-                    "pass_number": r.pass_number,
-                    "user_agent": getattr(r, "user_agent", "") or "",
-                    "payload": {},
-                    "request_id": "",
-                    "severity": "success" if r.is_valid else "danger",
-                    "ok": bool(r.is_valid),
-                })
 
         # --- 3. AuditLog générique -----------------------------------------
         if not source or source == "admin":
             try:
                 from apps.audit.models import AuditLog
 
-                qs = (
-                    AuditLog.objects.select_related("actor")
-                    .order_by("-created_at")
-                )
+                qs = AuditLog.objects.select_related("actor").order_by("-created_at")
                 if date_from:
                     qs = qs.filter(created_at__gte=date_from)
                 if date_to:
@@ -576,9 +585,15 @@ class GlobalAuditLogView(APIView):
                     action_str = str(r.action or "")
                     action_lower = action_str.lower()
                     # Inférence de sévérité pour coloration côté front
-                    if any(k in action_lower for k in ("delete", "revoke", "denied", "fail", "error", "block")):
+                    if any(
+                        k in action_lower
+                        for k in ("delete", "revoke", "denied", "fail", "error", "block")
+                    ):
                         sev = "danger"
-                    elif any(k in action_lower for k in ("login", "logout", "read", "view", "list", "export")):
+                    elif any(
+                        k in action_lower
+                        for k in ("login", "logout", "read", "view", "list", "export")
+                    ):
                         sev = "info"
                     elif any(k in action_lower for k in ("update", "edit", "change", "assign")):
                         sev = "warning"
@@ -590,24 +605,26 @@ class GlobalAuditLogView(APIView):
                     target = ""
                     if getattr(r, "target_ct_id", None) and getattr(r, "target_id", None):
                         target = f"{r.target_ct.model}#{r.target_id}"
-                    items.append({
-                        "id": f"audit_{r.pk}",
-                        "source": "admin",
-                        "occurred_at": r.created_at,
-                        "user_label": (r.actor.email if r.actor else "Système"),
-                        "user_role": "",
-                        "action": action_str,
-                        "action_code": action_lower,
-                        "target": target,
-                        "target_kind": "generic",
-                        "reason": r.summary or "",
-                        "ip_address": getattr(r, "ip_address", None),
-                        "user_agent": getattr(r, "user_agent", "") or "",
-                        "payload": getattr(r, "payload", {}) or {},
-                        "request_id": getattr(r, "request_id", "") or "",
-                        "severity": sev,
-                        "ok": sev != "danger",
-                    })
+                    items.append(
+                        {
+                            "id": f"audit_{r.pk}",
+                            "source": "admin",
+                            "occurred_at": r.created_at,
+                            "user_label": (r.actor.email if r.actor else "Système"),
+                            "user_role": "",
+                            "action": action_str,
+                            "action_code": action_lower,
+                            "target": target,
+                            "target_kind": "generic",
+                            "reason": r.summary or "",
+                            "ip_address": getattr(r, "ip_address", None),
+                            "user_agent": getattr(r, "user_agent", "") or "",
+                            "payload": getattr(r, "payload", {}) or {},
+                            "request_id": getattr(r, "request_id", "") or "",
+                            "severity": sev,
+                            "ok": sev != "danger",
+                        }
+                    )
             except Exception:
                 # AuditLog optionnel — l'app peut ne pas être branchée
                 pass
@@ -621,13 +638,16 @@ class GlobalAuditLogView(APIView):
 
         # Stats par source (avant pagination)
         from collections import Counter
+
         by_source = Counter([i["source"] for i in items])
 
-        return Response({
-            "count": total,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": max(1, (total + page_size - 1) // page_size),
-            "by_source": dict(by_source),
-            "rows": items[start:end],
-        })
+        return Response(
+            {
+                "count": total,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": max(1, (total + page_size - 1) // page_size),
+                "by_source": dict(by_source),
+                "rows": items[start:end],
+            }
+        )

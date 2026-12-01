@@ -3,6 +3,7 @@
 Règle unique appliquée au formulaire public, à l'API des agents et à l'admin.
 Le formulaire web en garde une copie (frontend/lib/entryPoints.ts).
 """
+
 from __future__ import annotations
 
 from apps.geo.models import EntryPoint, EntryPointType
@@ -22,7 +23,10 @@ ENTRY_TYPES_BY_TRANSPORT: dict[str, frozenset[str]] = {
 
 
 def entry_point_error(
-    transport_mode: str | None, entry_point: EntryPoint | None, *, check_active: bool = True,
+    transport_mode: str | None,
+    entry_point: EntryPoint | None,
+    *,
+    check_active: bool = True,
 ) -> str | None:
     """Motif de refus du point d'entrée pour ce transport, ou None s'il est admis."""
     if entry_point is None:

@@ -17,11 +17,11 @@ Toutes les tâches sont *idempotentes* : re-jouer 2x n'a aucun effet de bord
 double (voir invariant #2 de l'intent-compile). Verrou basé sur la contrainte
 UNIQUE (report_type, period_start, period_end) de GeneratedReport.
 """
+
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
-from typing import Optional
 
 from celery import shared_task
 from django.core.files.base import ContentFile
@@ -29,9 +29,12 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from .metrics import (
-    REPORT_DELIVERY_FAILED_TOTAL, REPORT_EMAIL_SENT_TOTAL,
-    REPORT_GENERATION_DURATION, REPORT_SMS_SENT_TOTAL,
-    REPORTS_FAILED_TOTAL, REPORTS_GENERATED_TOTAL,
+    REPORT_DELIVERY_FAILED_TOTAL,
+    REPORT_EMAIL_SENT_TOTAL,
+    REPORT_GENERATION_DURATION,
+    REPORT_SMS_SENT_TOTAL,
+    REPORTS_FAILED_TOTAL,
+    REPORTS_GENERATED_TOTAL,
     refresh_recipients_gauge,
 )
 
@@ -50,10 +53,13 @@ logger = logging.getLogger("epidemitracker.reports.tasks")
     retry_kwargs={"max_retries": 3},
     queue="reports",
 )
-def generate_weekly_report(self, period_start_iso: Optional[str] = None,
-                           period_end_iso: Optional[str] = None,
-                           triggered_by_user_id: Optional[int] = None,
-                           deliver: bool = True) -> int:
+def generate_weekly_report(
+    self,
+    period_start_iso: str | None = None,
+    period_end_iso: str | None = None,
+    triggered_by_user_id: int | None = None,
+    deliver: bool = True,
+) -> int:
     """Génère le rapport de la semaine.
 
     Args:
@@ -67,10 +73,13 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
         pk du GeneratedReport créé/existant (idempotent).
     """
     from apps.reports.models import (
-        GeneratedReport, ReportStatus, ReportType,
+        GeneratedReport,
+        ReportStatus,
+        ReportType,
     )
     from apps.reports.services.weekly_aggregator import (
-        aggregate_weekly, previous_week_period,
+        aggregate_weekly,
+        previous_week_period,
     )
     from apps.reports.services.weekly_excel import render_weekly_xlsx
     from apps.reports.services.weekly_pdf import render_weekly_pdf
@@ -92,7 +101,8 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
     if existing and existing.status == ReportStatus.READY:
         logger.info(
             "[reports] rapport hebdo déjà généré et READY — skip (id=%s code=%s)",
-            existing.pk, existing.report_code,
+            existing.pk,
+            existing.report_code,
         )
         _maybe_deliver(deliver, existing.pk)
         return existing.pk
@@ -117,7 +127,8 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
                 # Race condition : un autre worker a créé le même report en //
                 report = GeneratedReport.objects.get(
                     report_type=ReportType.WEEKLY,
-                    period_start=period_start, period_end=period_end,
+                    period_start=period_start,
+                    period_end=period_end,
                 )
                 if report.status == ReportStatus.READY:
                     _maybe_deliver(deliver, report.pk)
@@ -145,8 +156,7 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
                 save=False,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[reports] Excel/CSV render failed for %s: %s",
-                           report.report_code, exc)
+            logger.warning("[reports] Excel/CSV render failed for %s: %s", report.report_code, exc)
 
         report.summary_data = agg
         report.status = ReportStatus.READY
@@ -154,9 +164,12 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
         report.duration_ms = agg.get("meta", {}).get("generation_ms", 0)
         report.save()
 
-        logger.info("[reports] rapport %s généré (%s ms, %s KB PDF)",
-                    report.report_code, report.duration_ms,
-                    round(len(pdf_bytes) / 1024))
+        logger.info(
+            "[reports] rapport %s généré (%s ms, %s KB PDF)",
+            report.report_code,
+            report.duration_ms,
+            round(len(pdf_bytes) / 1024),
+        )
 
         # Métriques Prometheus
         REPORTS_GENERATED_TOTAL.labels(report_type=str(report.report_type)).inc()
@@ -165,8 +178,7 @@ def generate_weekly_report(self, period_start_iso: Optional[str] = None,
         ).observe(report.duration_ms / 1000.0)
 
     except Exception as exc:
-        logger.exception("[reports] génération %s a échoué : %s",
-                         report.report_code, exc)
+        logger.exception("[reports] génération %s a échoué : %s", report.report_code, exc)
         report.status = ReportStatus.FAILED
         report.error_message = str(exc)[:1000]
         report.save(update_fields=["status", "error_message", "updated_at"])
@@ -212,8 +224,12 @@ def _schedule_delivery(report_id: int) -> None:
     try:
         deliver_weekly_report.delay(report_id)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[reports] envoi du rapport %s non mis en file (%s) : "
-                       "reprise par la tâche périodique", report_id, exc)
+        logger.warning(
+            "[reports] envoi du rapport %s non mis en file (%s) : "
+            "reprise par la tâche périodique",
+            report_id,
+            exc,
+        )
 
 
 def _maybe_deliver(deliver: bool, report_id: int) -> None:
@@ -232,8 +248,7 @@ def _eligible_recipients(report, channel: str) -> list:
     )
     qs = qs.exclude(email="") if channel == "email" else qs.exclude(phone_number="")
     return [
-        r for r in qs
-        if not r.allowed_report_types or report.report_type in r.allowed_report_types
+        r for r in qs if not r.allowed_report_types or report.report_type in r.allowed_report_types
     ]
 
 
@@ -243,7 +258,9 @@ def _render_delivery(report, channel: str) -> tuple[str, str]:
         from apps.reports.services.weekly_email import render_weekly_email_html
 
         body = render_weekly_email_html(
-            report.summary_data, download_url="", pdf_attached=False,
+            report.summary_data,
+            download_url="",
+            pdf_attached=False,
         )
         return body, f"[EpiTrace] Rapport hebdomadaire — {report.report_code}"
     from apps.reports.services.weekly_sms import render_weekly_sms, validate_no_pii
@@ -266,8 +283,10 @@ def _latest_logs(qs):
     from apps.reports.models import ReportDeliveryLog
 
     newer = ReportDeliveryLog.objects.filter(
-        report=OuterRef("report"), recipient=OuterRef("recipient"),
-        channel=OuterRef("channel"), created_at__gt=OuterRef("created_at"),
+        report=OuterRef("report"),
+        recipient=OuterRef("recipient"),
+        channel=OuterRef("channel"),
+        created_at__gt=OuterRef("created_at"),
     )
     return qs.annotate(_superseded=Exists(newer)).filter(_superseded=False)
 
@@ -283,14 +302,16 @@ def _claim_new_delivery(report, rec, channel: str):
     with transaction.atomic():
         GeneratedReport.objects.select_for_update().get(pk=report.pk)
         if ReportDeliveryLog.objects.filter(
-            report=report, recipient=rec, channel=channel,
+            report=report,
+            recipient=rec,
+            channel=channel,
         ).exists():
             return None
         return ReportDeliveryLog.objects.create(
-            report=report, recipient=rec, channel=channel,
-            destination_masked=(
-                _mask_email(rec.email) if channel == "email" else rec.masked_phone
-            ),
+            report=report,
+            recipient=rec,
+            channel=channel,
+            destination_masked=(_mask_email(rec.email) if channel == "email" else rec.masked_phone),
             status=DeliveryStatus.QUEUED,
         )
 
@@ -316,8 +337,9 @@ def _dispatch(log, *, body: str, subject: str = "") -> str:
         )
         outcome = _apply_dispatch_result(log, result)
     except Exception as exc:  # noqa: BLE001
-        logger.exception("[reports] envoi %s vers %s en erreur : %s",
-                         log.channel, log.destination_masked, exc)
+        logger.exception(
+            "[reports] envoi %s vers %s en erreur : %s", log.channel, log.destination_masked, exc
+        )
         _mark_failed(log, str(exc), classify_error(str(exc)))
         outcome = "failed"
     log.save()
@@ -325,13 +347,16 @@ def _dispatch(log, *, body: str, subject: str = "") -> str:
     report_type = str(report.report_type)
     if outcome == "failed":
         REPORT_DELIVERY_FAILED_TOTAL.labels(
-            report_type=report_type, channel=log.channel, reason="provider_error",
+            report_type=report_type,
+            channel=log.channel,
+            reason="provider_error",
         ).inc()
     elif log.channel == "email":
         REPORT_EMAIL_SENT_TOTAL.labels(report_type=report_type).inc()
     else:
         REPORT_SMS_SENT_TOTAL.labels(
-            report_type=report_type, provider=str(log.provider or "unknown"),
+            report_type=report_type,
+            provider=str(log.provider or "unknown"),
         ).inc()
     return outcome
 
@@ -362,8 +387,9 @@ def _send_channel(report_id: int, channel: str) -> dict:
     try:
         counts = _deliver_channel(report, channel)
     except _PiiInSmsError as exc:
-        logger.error("[reports] SMS refusé — PII détectée dans %s : %s",
-                     report.report_code, exc.violations)
+        logger.error(
+            "[reports] SMS refusé — PII détectée dans %s : %s", report.report_code, exc.violations
+        )
         return {"ok": False, "reason": str(exc), "violations": exc.violations}
     return {"ok": True, **counts, "report_code": report.report_code}
 
@@ -388,8 +414,7 @@ def deliver_weekly_report(self, report_id: int) -> dict:
         try:
             results[channel] = _send_channel(report_id, channel)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("[reports] envoi %s du rapport %s : %s",
-                             channel, report_id, exc)
+            logger.exception("[reports] envoi %s du rapport %s : %s", channel, report_id, exc)
             results[channel] = {"ok": False, "error": str(exc)}
     return {"report_id": report_id, **results}
 
@@ -411,7 +436,8 @@ def dispatch_weekly_report(self) -> dict:
     from apps.reports.models import AutomatedReportSchedule, ReportType
 
     schedule = AutomatedReportSchedule.objects.filter(
-        report_type=ReportType.WEEKLY, is_active=True,
+        report_type=ReportType.WEEKLY,
+        is_active=True,
     ).first()
     if not schedule:
         logger.info("[reports] aucun schedule WEEKLY actif — skip dispatch")
@@ -441,19 +467,21 @@ def request_retry_of_failures(report) -> int:
 
     failed = (DeliveryStatus.FAILED, DeliveryStatus.PERMANENTLY_FAILED)
     ids = list(
-        _latest_logs(report.deliveries.filter(status__in=failed))
-        .values_list("pk", flat=True)
+        _latest_logs(report.deliveries.filter(status__in=failed)).values_list("pk", flat=True)
     )
     now = timezone.now()
     count = ReportDeliveryLog.objects.filter(pk__in=ids, status__in=failed).update(
-        status=DeliveryStatus.RETRYING, next_retry_at=now, updated_at=now,
+        status=DeliveryStatus.RETRYING,
+        next_retry_at=now,
+        updated_at=now,
     )
     if count:
         try:
             retry_failed_weekly_reports.delay(report_id=report.pk)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[reports] relance non mise en file (%s) : "
-                           "reprise par la tâche périodique", exc)
+            logger.warning(
+                "[reports] relance non mise en file (%s) : " "reprise par la tâche périodique", exc
+            )
     return count
 
 
@@ -489,23 +517,29 @@ def _reconcile_stale(now) -> int:
     )
 
     fixed = GeneratedReport.objects.filter(
-        status=ReportStatus.GENERATING, updated_at__lt=now - STALE_GENERATION_AFTER,
+        status=ReportStatus.GENERATING,
+        updated_at__lt=now - STALE_GENERATION_AFTER,
     ).update(
-        status=ReportStatus.FAILED, updated_at=now,
+        status=ReportStatus.FAILED,
+        updated_at=now,
         error_message="Génération interrompue (tâche bloquée) : relancez la génération.",
     )
     stale = ReportDeliveryLog.objects.filter(
-        status=DeliveryStatus.QUEUED, updated_at__lt=now - STALE_DELIVERY_AFTER,
+        status=DeliveryStatus.QUEUED,
+        updated_at__lt=now - STALE_DELIVERY_AFTER,
     )
     for log in stale:
         notif = (
             Notification.all_objects.filter(pk=log.notification_id).first()
-            if log.notification_id else None
+            if log.notification_id
+            else None
         )
         if notif is None:
             _mark_failed(log, "Envoi interrompu avant sa mise en file.", "")
         elif notif.status in (
-            NotificationStatus.SENT, NotificationStatus.DELIVERED, NotificationStatus.READ,
+            NotificationStatus.SENT,
+            NotificationStatus.DELIVERED,
+            NotificationStatus.READ,
         ):
             log.status = DeliveryStatus.SENT
             log.sent_at = notif.sent_at or now
@@ -532,15 +566,17 @@ def _catch_up_recent_reports(now) -> int:
 
     sent = 0
     recent = GeneratedReport.objects.filter(
-        status=ReportStatus.READY, generated_at__gte=now - CATCH_UP_WINDOW,
+        status=ReportStatus.READY,
+        generated_at__gte=now - CATCH_UP_WINDOW,
     )
     for report in recent:
         for channel in ("email", "sms"):
             try:
                 counts = _deliver_channel(report, channel)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("[reports] rattrapage %s %s : %s",
-                                 report.report_code, channel, exc)
+                logger.exception(
+                    "[reports] rattrapage %s %s : %s", report.report_code, channel, exc
+                )
                 continue
             sent += sum(v for k, v in counts.items() if k != "skipped")
     return sent
@@ -553,7 +589,8 @@ def _retry_one(log_id: int, rendered: dict) -> str:
 
     current = ReportDeliveryLog.objects.filter(pk=log_id).first()
     if (
-        current is not None and current.status == DeliveryStatus.FAILED
+        current is not None
+        and current.status == DeliveryStatus.FAILED
         and not is_retryable(classify_error(current.error_message))
     ):
         # Ancien journal « échec » sur une erreur définitive : plus de relance
@@ -615,8 +652,10 @@ def retry_failed_weekly_reports(report_id: int | None = None) -> dict:
         outcomes[_retry_one(log_id, rendered)] += 1
 
     result = {
-        "retried": outcomes["retried"], "permanently_failed": outcomes["permanent"],
-        "reconciled": reconciled, "caught_up": caught_up,
+        "retried": outcomes["retried"],
+        "permanently_failed": outcomes["permanent"],
+        "reconciled": reconciled,
+        "caught_up": caught_up,
     }
     logger.info("[reports] relances : %s", result)
     return result
@@ -652,10 +691,13 @@ def cleanup_expired_report_files(days_to_keep: int = 90) -> dict:
     # Rafraîchit la Gauge des destinataires (une fois par semaine suffit)
     refresh_recipients_gauge()
 
-    logger.info("[reports] cleanup : %s PDFs + %s Excel supprimés (>%s j)",
-                freed_pdf, freed_excel, days_to_keep)
-    return {"freed_pdf": freed_pdf, "freed_excel": freed_excel,
-            "days_to_keep": days_to_keep}
+    logger.info(
+        "[reports] cleanup : %s PDFs + %s Excel supprimés (>%s j)",
+        freed_pdf,
+        freed_excel,
+        days_to_keep,
+    )
+    return {"freed_pdf": freed_pdf, "freed_excel": freed_excel, "days_to_keep": days_to_keep}
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +713,7 @@ def _mark_failed(log, message: str, error_code: str) -> None:
     log.error_message = (message or "")[:500]
     if is_retryable(error_code) and log.retry_count < MAX_AUTO_RETRIES:
         log.status = DeliveryStatus.FAILED
-        log.next_retry_at = timezone.now() + timedelta(minutes=5 * (2 ** log.retry_count))
+        log.next_retry_at = timezone.now() + timedelta(minutes=5 * (2**log.retry_count))
     else:
         log.status = DeliveryStatus.PERMANENTLY_FAILED
         log.next_retry_at = None
@@ -695,7 +737,9 @@ def _apply_dispatch_result(log, result) -> str:
     log.notification_id = result.notification_id
     notif = Notification.objects.filter(pk=result.notification_id).first()
     if notif is not None and notif.status in (
-        NotificationStatus.SENT, NotificationStatus.DELIVERED, NotificationStatus.READ,
+        NotificationStatus.SENT,
+        NotificationStatus.DELIVERED,
+        NotificationStatus.READ,
     ):
         log.status = DeliveryStatus.SENT
         log.sent_at = notif.sent_at or timezone.now()
